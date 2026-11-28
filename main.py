@@ -31,15 +31,14 @@ ADMIN_CHAT_ID = os.getenv("ADMIN_CHAT_ID")
 KEEP_ALIVE_URL = os.getenv("KEEP_ALIVE_URL", "https://ttbot-vw3o.onrender.com/")
 PING_INTERVAL = 240
 
-# Yeni konfiqurasiyalar
 MAX_FILE_SIZE_MB = 49.5
-RATE_LIMIT_SECONDS = 10          # istifadəçi başına minimum gözləmə
-MAX_CONCURRENT_DOWNLOADS = 3     # eyni vaxtda maksimum yükləmə
+RATE_LIMIT_SECONDS = 10
+MAX_CONCURRENT_DOWNLOADS = 3
+
 ALLOWED_DOMAINS = (
     "tiktok.com", "www.tiktok.com", "vm.tiktok.com", "vt.tiktok.com",
     "instagram.com", "www.instagram.com", "instagr.am",
 )
-COOKIES_FILE = os.getenv("COOKIES_FILE", "cookies.txt")
 
 if not BOT_TOKEN:
     raise ValueError("BOT_TOKEN environment variable yoxdur!")
@@ -51,7 +50,7 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # ================== QLOBAL VƏZİYYƏT ==================
-_user_last_request = defaultdict(float)      # rate limit üçün
+_user_last_request = defaultdict(float)
 _download_semaphore = asyncio.Semaphore(MAX_CONCURRENT_DOWNLOADS)
 _stats = {"total_downloads": 0, "total_failures": 0, "start_time": datetime.now()}
 
@@ -75,20 +74,18 @@ def stats_route():
         "total_failures": _stats["total_failures"],
     }, 200
 
-# ================== KEEP-ALIVE (Sadələşdirilmiş) ==================
-def keep_alive_loop(bot):
-    """Yalnız özünə ping atır, adminə mesaj göndərmir (spam yoxdur)."""
+# ================== KEEP-ALIVE ==================
+def keep_alive_loop():
+    """Render-in yatmasının qarşısını almaq üçün sadə ping."""
     while True:
         try:
-            resp = requests.get(KEEP_ALIVE_URL, timeout=12)
-            logger.debug(f"Keep-alive → {resp.status_code}")
+            requests.get(KEEP_ALIVE_URL, timeout=12)
         except Exception as e:
             logger.warning(f"Keep-alive xətası: {e}")
         time.sleep(PING_INTERVAL)
 
 # ================== KÖMƏKÇİ FUNKSİYALAR ==================
 def is_allowed_domain(url: str) -> bool:
-    """SSRF qoruması: yalnız icazəli domenlər."""
     try:
         from urllib.parse import urlparse
         host = urlparse(url).hostname.lower()
@@ -97,7 +94,6 @@ def is_allowed_domain(url: str) -> bool:
         return False
 
 def check_rate_limit(user_id: int) -> tuple[bool, int]:
-    """İstifadəçi başına rate limit. (icazə, qalan_saniyə)"""
     now = time.time()
     last = _user_last_request[user_id]
     elapsed = now - last
@@ -107,7 +103,6 @@ def check_rate_limit(user_id: int) -> tuple[bool, int]:
     return True, 0
 
 def rate_limit_decorator(func):
-    """Handler üçün rate limit dekoratoru."""
     @wraps(func)
     async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if update.effective_user:
@@ -120,9 +115,8 @@ def rate_limit_decorator(func):
         return await func(update, context)
     return wrapper
 
-# ================== VIDEO YÜKLƏMƏ (Düzəldilmiş) ==================
+# ================== VIDEO YÜKLƏMƏ ==================
 def download_video(url: str) -> str | None:
-    """yt-dlp ilə video yükləyir. Xəta halında None qaytarır."""
     ydl_opts = {
         "format": "best[height<=720][ext=mp4]/best[ext=mp4]/bestvideo[ext=mp4]+bestaudio/best",
         "outtmpl": os.path.join(tempfile.mkdtemp(prefix="tgdl_"), "%(id)s.%(ext)s"),
@@ -132,34 +126,26 @@ def download_video(url: str) -> str | None:
         "retries": 4,
         "fragment_retries": 4,
         "socket_timeout": 30,
-        "max_filesize": int(MAX_FILE_SIZE_MB * 1024 * 1024),  # Əvvəlcədən məhdudlaşdır
+        "max_filesize": int(MAX_FILE_SIZE_MB * 1024 * 1024),
         "http_headers": {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
             "Referer": "https://www.tiktok.com/",
         },
     }
 
-    # Cookies varsa əlavə et (Instagram üçün)
-    if os.path.exists(COOKIES_FILE):
-        ydl_opts["cookiefile"] = COOKIES_FILE
-
     tmp_dir = None
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=True)
 
-            # 🔴 KRİTİK: info None yoxlaması
             if not info:
-                logger.warning(f"info None qaytardı: {url}")
                 return None
 
             if info.get("_type") == "playlist":
-                logger.warning(f"Playlist dəstəklənmir: {url}")
                 return None
 
             filename = ydl.prepare_filename(info)
 
-            # Extension dəyişibsə, tap
             if not os.path.exists(filename):
                 base_dir = os.path.dirname(filename)
                 for f in os.listdir(base_dir):
@@ -168,32 +154,22 @@ def download_video(url: str) -> str | None:
                         break
 
             if os.path.exists(filename) and os.path.getsize(filename) > 10000:
-                tmp_dir = os.path.dirname(filename)  # saxla, finally-də silmək üçün
+                tmp_dir = os.path.dirname(filename)
                 return filename
 
             return None
 
-    except yt_dlp.utils.DownloadError as e:
-        logger.error(f"yt-dlp DownloadError [{url}]: {e}")
-        return None
     except Exception as e:
-        logger.error(f"Download xətası [{url}]: {e}", exc_info=True)
+        logger.error(f"Download xətası [{url}]: {e}")
         return None
     finally:
-        # Uğursuz halda tmp qovluğu təmizlə (uğurluda handler siləcək)
         if tmp_dir is None:
-            pass  # handler özü təmizləyəcək
-
-# ================== ERROR HANDLER ==================
-async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
-    logger.error("Exception:", exc_info=context.error)
-    if isinstance(update, Update) and update.effective_message:
-        try:
-            await update.effective_message.reply_text("❌ Gözlənilməz xəta. Yenidən cəhd edin.")
-        except Exception:
             pass
 
-# ================== ƏMRLƏR ==================
+# ================== HANDLERS ==================
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
+    logger.error("Exception:", exc_info=context.error)
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     keyboard = [
         [InlineKeyboardButton("📖 Kömək", callback_data="help"),
@@ -219,15 +195,10 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "**Dəstəklənən platformalar:**\n"
         "• TikTok (su nişansız)\n"
         "• Instagram Reels / Posts\n\n"
-        "**Necə istifadə etməli:**\n"
-        "1. Linki kopyalayın\n"
-        "2. Botа göndərin\n"
-        "3. Video hazır olana qədər gözləyin\n\n"
         "**Limitlər:**\n"
         f"• Maksimum fayl ölçüsü: {MAX_FILE_SIZE_MB} MB\n"
         f"• Rate limit: hər {RATE_LIMIT_SECONDS} saniyədə 1 video\n"
-        f"• Eyni vaxtda maksimum {MAX_CONCURRENT_DOWNLOADS} yükləmə\n\n"
-        "**Qeyd:** Bəzi Instagram videoları üçün cookies tələb olunur.",
+        f"• Eyni vaxtda maksimum {MAX_CONCURRENT_DOWNLOADS} yükləmə",
         parse_mode=ParseMode.MARKDOWN,
     )
 
@@ -239,8 +210,7 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"📊 **Bot Statistikası**\n\n"
         f"⏱ İşləmə müddəti: {hours}s {minutes}d {seconds}san\n"
         f"✅ Uğurlu yükləmələr: {_stats['total_downloads']}\n"
-        f"❌ Uğursuz cəhdlər: {_stats['total_failures']}\n"
-        f"👥 Aktiv istifadəçi (rate limit): {len(_user_last_request)}",
+        f"❌ Uğursuz cəhdlər: {_stats['total_failures']}",
         parse_mode=ParseMode.MARKDOWN,
     )
 
@@ -250,28 +220,20 @@ async def ping_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     latency = int((time.time() - start_t) * 1000)
     await msg.edit_text(f"🏓 Pong! `{latency}ms`", parse_mode=ParseMode.MARKDOWN)
 
-# ================== CALLBACK HANDLER ==================
 async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()  # 🔴 KRİTİK: callback təsdiqi
-
+    await query.answer()
     if query.data == "help":
-        await query.message.reply_text(
-            "📖 Kömək üçün /help yazın və ya link göndərin."
-        )
+        await query.message.reply_text("📖 Kömək üçün /help yazın və ya link göndərin.")
     elif query.data == "stats":
-        uptime = datetime.now() - _stats["start_time"]
         await query.message.reply_text(
-            f"📊 Uğurlu: {_stats['total_downloads']} | Uğursuz: {_stats['total_failures']} | "
-            f"Uptime: {int(uptime.total_seconds())}s"
+            f"📊 Uğurlu: {_stats['total_downloads']} | Uğursuz: {_stats['total_failures']}"
         )
 
-# ================== ƏSAS HANDLER ==================
 @rate_limit_decorator
 async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
     url = update.message.text.strip()
 
-    # Domain yoxlaması (SSRF qoruması)
     if not is_allowed_domain(url):
         await update.message.reply_text(
             "❌ Yalnız **TikTok** və **Instagram** linkləri qəbul edilir.",
@@ -285,7 +247,6 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
     file_path = None
     tmp_dir = None
 
-    # Semaphore ilə eyni vaxtda yükləmə məhdudiyyəti
     async with _download_semaphore:
         try:
             await status_msg.edit_text("⏳ Video yüklənir...")
@@ -294,27 +255,18 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
             if not file_path or not os.path.exists(file_path):
                 _stats["total_failures"] += 1
-                await status_msg.edit_text(
-                    "❌ Video yüklənə bilmədi.\n\n"
-                    "• Linkdə video olmaya bilər (şəkil/slayd)\n"
-                    "• Link etibarsız və ya silinib\n"
-                    "• Instagram üçün cookies lazım ola bilər"
-                )
+                await status_msg.edit_text("❌ Video yüklənə bilmədi.")
                 return
 
             tmp_dir = os.path.dirname(file_path)
             size_mb = os.path.getsize(file_path) / (1024 * 1024)
 
             if size_mb > MAX_FILE_SIZE_MB:
-                await status_msg.edit_text(
-                    f"⚠️ Video çox böyükdür ({size_mb:.1f} MB).\n"
-                    f"Telegram limiti {MAX_FILE_SIZE_MB} MB-dır."
-                )
+                await status_msg.edit_text(f"⚠️ Video çox böyükdür ({size_mb:.1f} MB).")
                 return
 
             await status_msg.edit_text("📤 Telegram-a göndərilir...")
 
-            # 🔴 KRİTİK DÜZƏLİŞ: read/write/connect_timeout SİLİNDİ
             with open(file_path, "rb") as video_file:
                 await update.message.reply_video(
                     video=video_file,
@@ -329,30 +281,31 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
             _stats["total_failures"] += 1
             logger.error(f"Handler xətası: {e}", exc_info=True)
             try:
-                await status_msg.edit_text("❌ Xəta baş verdi. Yenidən cəhd edin.")
-            except Exception:
+                await status_msg.edit_text("❌ Xəta baş verdi.")
+            except:
                 pass
         finally:
-            # Fayl və tmp qovluğunu təmizlə
             if tmp_dir and os.path.exists(tmp_dir):
-                try:
-                    shutil.rmtree(tmp_dir, ignore_errors=True)
-                except Exception:
-                    pass
+                shutil.rmtree(tmp_dir, ignore_errors=True)
             elif file_path and os.path.exists(file_path):
-                try:
-                    os.remove(file_path)
-                except Exception:
-                    pass
+                try: os.remove(file_path)
+                except: pass
 
 # ================== START ==================
 def main():
+    # 🔴 PYTHON 3.14 XƏTASININ HƏLLİ (Event Loop)
+    try:
+        loop = asyncio.get_event_loop()
+    except RuntimeError:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+
     request = HTTPXRequest(
-        connection_pool_size=8,          # azaldıldı (30 → 8)
+        connection_pool_size=8,
         connect_timeout=20.0,
         read_timeout=60.0,
         write_timeout=60.0,
-        media_write_timeout=120.0,       # video yükləmə üçün ayrıca
+        media_write_timeout=120.0,
     )
 
     application = (
@@ -362,7 +315,6 @@ def main():
         .build()
     )
 
-    # Handlers
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("help", help_command))
     application.add_handler(CommandHandler("stats", stats_command))
@@ -371,24 +323,17 @@ def main():
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_link))
     application.add_error_handler(error_handler)
 
-    # Keep-alive thread (sadələşdirilmiş)
-    ka_thread = threading.Thread(
-        target=keep_alive_loop, args=(application.bot,), daemon=True
-    )
+    ka_thread = threading.Thread(target=keep_alive_loop, daemon=True)
     ka_thread.start()
-    logger.info("Keep-alive thread started")
 
-    # Flask health server
     port = int(os.environ.get("PORT", 10000))
     flask_thread = threading.Thread(
         target=lambda: app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False),
         daemon=True,
     )
     flask_thread.start()
-    logger.info(f"Flask started on port {port}")
 
     logger.info("Bot polling başladı...")
-    # 🔴 DÜZƏLİŞ: close_loop=False və əl ilə loop SİLİNDİ
     application.run_polling(
         allowed_updates=Update.ALL_TYPES,
         drop_pending_updates=True,
